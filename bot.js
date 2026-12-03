@@ -1,9 +1,9 @@
+
 import makeWASocket, {
     DisconnectReason,
     useMultiFileAuthState,
     generateWAMessageFromContent,
     jidNormalizedUser,
-    areJidsSameUser,
     proto
 } from '@whiskeysockets/baileys'
 
@@ -13,26 +13,70 @@ import qrcode from 'qrcode-terminal'
 
 const NUMERO_PERMITIDO = '56963451962'
 
+const LID_PERMITIDO = '61989414023200'
+
+const USUARIOS_PERMITIDOS = new Set([
+    `${NUMERO_PERMITIDO}@s.whatsapp.net`,
+    `${LID_PERMITIDO}@lid`
+])
+
 const ZONA_HORARIA = 'America/Santiago'
+
+const mensajesProcesados = new Set()
+
+let reconexionPendiente = null
+
+// ═══════════ VALIDAR USUARIO ═══════════
+
+function usuarioAutorizado(message) {
+
+    const jid = message.key.remoteJid
+
+    if (!jid) return false
+
+    // Bloquear grupos, estados y canales
+    if (
+        !jid.endsWith('@s.whatsapp.net') &&
+        !jid.endsWith('@lid')
+    ) {
+        return false
+    }
+
+    const identificadores = [
+        jid,
+        message.key.remoteJidAlt
+    ].filter(Boolean)
+
+    return identificadores.some(id =>
+        USUARIOS_PERMITIDOS.has(
+            jidNormalizedUser(id)
+        )
+    )
+}
 
 // ═══════════ MENÚ INTERACTIVO ═══════════
 
 async function enviarMenu(sock, jid) {
+
     const mensaje = generateWAMessageFromContent(
         jid,
         {
             interactiveMessage:
                 proto.Message.InteractiveMessage.create({
+
                     header: {
                         title: '🤖 Menú de Mi Bot',
                         hasMediaAttachment: false
                     },
+
                     body: {
                         text: '¡Bienvenido! Selecciona una de las siguientes opciones.'
                     },
+
                     footer: {
-                        text: 'Asistente automático'
+                        text: 'Asistente automático privado'
                     },
+
                     nativeFlowMessage: {
                         buttons: [
                             {
@@ -65,8 +109,14 @@ async function enviarMenu(sock, jid) {
         }
     )
 
+    // Evitar procesar mensajes enviados por el bot
+    if (mensaje.key.id) {
+        registrarMensaje(mensaje.key.id)
+    }
+
     await sock.relayMessage(jid, mensaje.message, {
         messageId: mensaje.key.id,
+
         additionalNodes: [
             {
                 tag: 'biz',
@@ -94,9 +144,25 @@ async function enviarMenu(sock, jid) {
     })
 }
 
+// ═══════════ CONTROL DE DUPLICADOS ═══════════
+
+function registrarMensaje(id) {
+
+    if (!id) return
+
+    mensajesProcesados.add(id)
+
+    const temporizador = setTimeout(() => {
+        mensajesProcesados.delete(id)
+    }, 120_000)
+
+    temporizador.unref()
+}
+
 // ═══════════ LEER MENSAJES Y BOTONES ═══════════
 
 function obtenerComando(message) {
+
     let contenido = message.message
 
     if (!contenido) return null
@@ -104,11 +170,13 @@ function obtenerComando(message) {
     while (
         contenido?.viewOnceMessage?.message ||
         contenido?.viewOnceMessageV2?.message ||
+        contenido?.viewOnceMessageV2Extension?.message ||
         contenido?.ephemeralMessage?.message
     ) {
         contenido =
             contenido.viewOnceMessage?.message ||
             contenido.viewOnceMessageV2?.message ||
+            contenido.viewOnceMessageV2Extension?.message ||
             contenido.ephemeralMessage?.message
     }
 
@@ -126,10 +194,17 @@ function obtenerComando(message) {
 
     if (respuesta) {
         try {
+
             const params = JSON.parse(respuesta)
+
             texto = params.id || texto
+
         } catch (error) {
-            console.error('Error al leer botón:', error.message)
+
+            console.error(
+                'Error al leer botón:',
+                error.message
+            )
         }
     }
 
@@ -141,47 +216,80 @@ function obtenerComando(message) {
 // ═══════════ CONEXIÓN CON WHATSAPP ═══════════
 
 async function connectToWhatsApp() {
+
     const { state, saveCreds } =
         await useMultiFileAuthState('auth_info_baileys')
 
     const sock = makeWASocket({
         auth: state,
-        markOnlineOnConnect: false
+        markOnlineOnConnect: false,
+        syncFullHistory: false
     })
 
     // ═══════════ ESTADO DE CONEXIÓN ═══════════
 
     sock.ev.on('connection.update', (update) => {
+
         const { connection, lastDisconnect, qr } = update
 
         if (qr) {
-            console.log('Escanea el código QR:')
-            qrcode.generate(qr, { small: true })
+
+            console.log('📱 Escanea el código QR:')
+
+            qrcode.generate(qr, {
+                small: true
+            })
         }
 
         if (connection === 'close') {
+
             const statusCode =
                 lastDisconnect?.error?.output?.statusCode
 
             const shouldReconnect =
-                statusCode !== DisconnectReason.loggedOut
+                statusCode !== DisconnectReason.loggedOut &&
+                statusCode !== DisconnectReason.connectionReplaced
 
             console.log(
-                'Conexión cerrada. Reconectar:',
+                '⚠️ Conexión cerrada. Reconectar:',
                 shouldReconnect
             )
 
-            if (shouldReconnect) {
-                setTimeout(() => {
+            if (shouldReconnect && !reconexionPendiente) {
+
+                reconexionPendiente = setTimeout(() => {
+
+                    reconexionPendiente = null
+
                     connectToWhatsApp().catch(console.error)
+
                 }, 3000)
+
+            } else if (!shouldReconnect) {
+
+                console.log(
+                    '❌ Sesión cerrada o reemplazada.'
+                )
             }
         }
 
         if (connection === 'open') {
-            console.log('✅ ¡Bot conectado a WhatsApp!')
+
+            if (reconexionPendiente) {
+                clearTimeout(reconexionPendiente)
+                reconexionPendiente = null
+            }
+
+            console.log('══════════════════════════════')
+            console.log('✅ Bot conectado a WhatsApp')
             console.log('✅ Botonera interactiva habilitada')
-            console.log('🔒 Usuario autorizado:', NUMERO_PERMITIDO)
+            console.log('🔒 Modo privado activado')
+            console.log('📱 Número:', NUMERO_PERMITIDO)
+            console.log('🔑 LID:', LID_PERMITIDO)
+            console.log('🚫 Grupos bloqueados')
+            console.log('🚫 Otros usuarios bloqueados')
+            console.log('🟢 Esperando comandos...')
+            console.log('══════════════════════════════')
         }
     })
 
@@ -192,52 +300,45 @@ async function connectToWhatsApp() {
     // ═══════════ RECEPCIÓN DE MENSAJES ═══════════
 
     sock.ev.on('messages.upsert', async (event) => {
+
         if (event.type !== 'notify') return
 
         for (const message of event.messages) {
 
-const jid = message.key.remoteJid
+            const jid = message.key.remoteJid
+            const id = message.key.id
 
-if (!jid) continue
+            if (!jid || !id) continue
 
-const numeroAutorizado =
-    `${NUMERO_PERMITIDO}@s.whatsapp.net`
+            // Autorizar únicamente tu chat privado
+            if (!usuarioAutorizado(message)) continue
 
-// Ignorar grupos
-if (jid.endsWith('@g.us')) continue
+            // Permitir comandos enviados desde tu cuenta
+            // No ignorar message.key.fromMe
 
-// Comprobar el número autorizado
-const identificadores = [
-    jid,
-    message.key.remoteJidAlt
-].filter(Boolean)
-
-const autorizado = identificadores.some(id =>
-    areJidsSameUser(
-        jidNormalizedUser(id),
-        numeroAutorizado
-    )
-)
-
-if (!autorizado) continue
+            // Evitar mensajes duplicados
+            if (mensajesProcesados.has(id)) continue
 
             // Ignorar mensajes antiguos
             const timestamp =
                 Number(message.messageTimestamp) * 1000
 
+            if (!Number.isFinite(timestamp)) continue
+
             if (Date.now() - timestamp > 60_000) continue
 
-            // Obtener texto o ID del botón
+            // Obtener texto o botón
             const texto = obtenerComando(message)
 
             if (!texto) continue
 
-            const autor =
-                message.key.participant || 'desconocido'
+            // Registrar mensaje procesado
+            registrarMensaje(id)
 
-            console.log(`📩 ${autor}: ${texto}`)
+            console.log(`📩 Comando recibido: ${texto}`)
 
             try {
+
                 switch (texto) {
 
                     // ═══════════ MENÚ ═══════════
@@ -249,46 +350,71 @@ if (!autorizado) continue
                         await enviarMenu(sock, jid)
 
                         console.log('✅ Menú enviado')
+
                         break
 
                     // ═══════════ SALUDO ═══════════
 
+                    case '!saludo':
                     case 'saludo':
 
                         await sock.sendMessage(jid, {
-                            text: '¡Hola! 👋 ¿Cómo están? Espero que tengan un excelente día.'
+                            text: '¡Hola! 👋 Espero que tengas un excelente día.'
                         })
+
+                        console.log('✅ Saludo enviado')
 
                         break
 
                     // ═══════════ HORA ═══════════
 
+                    case '!hora':
                     case 'hora': {
 
-                        const hora = new Date().toLocaleTimeString(
-                            'es-CL',
-                            {
-                                timeZone: ZONA_HORARIA,
-                                hour: '2-digit',
-                                minute: '2-digit',
-                                second: '2-digit',
-                                hour12: false
-                            }
-                        )
+                        const hora =
+                            new Date().toLocaleTimeString(
+                                'es-CL',
+                                {
+                                    timeZone: ZONA_HORARIA,
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                    second: '2-digit',
+                                    hour12: false
+                                }
+                            )
 
                         await sock.sendMessage(jid, {
                             text: `🕒 *Hora actual de Chile:* ${hora}`
                         })
 
+                        console.log('✅ Hora enviada')
+
                         break
                     }
 
-                    // Ignorar conversaciones normales
+                    // ═══════════ ESTADO DEL BOT ═══════════
+
+                    case '!estado':
+                    case 'estado':
+
+                        await sock.sendMessage(jid, {
+                            text:
+                                '🟢 *BOT OPERATIVO*\n\n' +
+                                '✅ Conectado a WhatsApp\n' +
+                                '🔒 Modo privado activo\n' +
+                                '⚡ Sistema funcionando'
+                        })
+
+                        break
+
+                    // ═══════════ IGNORAR OTROS MENSAJES ═══════════
+
                     default:
                         break
                 }
 
             } catch (error) {
+
                 console.error(
                     '❌ Error al responder:',
                     error.message
