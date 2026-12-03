@@ -1,8 +1,9 @@
-
 import makeWASocket, {
     DisconnectReason,
     useMultiFileAuthState,
     generateWAMessageFromContent,
+    jidNormalizedUser,
+    areJidsSameUser,
     proto
 } from '@whiskeysockets/baileys'
 
@@ -10,9 +11,7 @@ import qrcode from 'qrcode-terminal'
 
 // ═══════════ CONFIGURACIÓN ═══════════
 
-const CHATS_PERMITIDOS = [
-    '56994845606-1496940682@g.us'
-]
+const NUMERO_PERMITIDO = '569XXXXXXXX'
 
 const ZONA_HORARIA = 'America/Santiago'
 
@@ -182,7 +181,7 @@ async function connectToWhatsApp() {
         if (connection === 'open') {
             console.log('✅ ¡Bot conectado a WhatsApp!')
             console.log('✅ Botonera interactiva habilitada')
-            console.log('📱 Grupos permitidos:', CHATS_PERMITIDOS)
+            console.log('🔒 Usuario autorizado:', NUMERO_PERMITIDO)
         }
     })
 
@@ -197,13 +196,30 @@ async function connectToWhatsApp() {
 
         for (const message of event.messages) {
 
-            // Ignorar mensajes propios
-            if (message.key.fromMe) continue
+const jid = message.key.remoteJid
 
-            const jid = message.key.remoteJid
+if (!jid) continue
 
-            // Responder únicamente a grupos autorizados
-            if (!CHATS_PERMITIDOS.includes(jid)) continue
+const numeroAutorizado =
+    `${NUMERO_PERMITIDO}@s.whatsapp.net`
+
+// Ignorar grupos
+if (jid.endsWith('@g.us')) continue
+
+// Comprobar el número autorizado
+const identificadores = [
+    jid,
+    message.key.remoteJidAlt
+].filter(Boolean)
+
+const autorizado = identificadores.some(id =>
+    areJidsSameUser(
+        jidNormalizedUser(id),
+        numeroAutorizado
+    )
+)
+
+if (!autorizado) continue
 
             // Ignorar mensajes antiguos
             const timestamp =
