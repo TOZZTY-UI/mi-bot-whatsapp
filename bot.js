@@ -11,7 +11,7 @@ import qrcode from 'qrcode-terminal'
 
 // ═══════════ CONFIGURACIÓN ═══════════
 
-const NUMERO_PERMITIDO = '569XXXXXXXX'
+const NUMERO_PERMITIDO = '56963451962'
 
 const ZONA_HORARIA = 'America/Santiago'
 
