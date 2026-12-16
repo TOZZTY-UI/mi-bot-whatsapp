@@ -8,12 +8,14 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys'
 
 import qrcode from 'qrcode-terminal'
+import express from 'express'
+import { timingSafeEqual } from 'node:crypto'
 
 // ═══════════ CONFIGURACIÓN ═══════════
 
-const NUMERO_PERMITIDO = '56963451962'
+const NUMERO_PERMITIDO = process.env.NUMERO_PERMITIDO || ''
 
-const LID_PERMITIDO = '61989414023200'
+const LID_PERMITIDO = process.env.LID_PERMITIDO || ''
 
 const USUARIOS_PERMITIDOS = new Set([
     `${NUMERO_PERMITIDO}@s.whatsapp.net`,
@@ -25,6 +27,35 @@ const ZONA_HORARIA = 'America/Santiago'
 const mensajesProcesados = new Set()
 
 let reconexionPendiente = null
+let socketActivo = null
+const API_TOKEN = process.env.BOT_API_TOKEN || ''
+const N8N_WEBHOOK_URL = process.env.N8N_WEBHOOK_URL || ''
+const N8N_TOKEN = process.env.N8N_WEBHOOK_TOKEN || ''
+if (!/^\d{8,15}$/.test(NUMERO_PERMITIDO) || !/^\d+$/.test(LID_PERMITIDO) || API_TOKEN.length < 32) {
+    throw new Error('Configura NUMERO_PERMITIDO, LID_PERMITIDO y BOT_API_TOKEN (mínimo 32 caracteres)')
+}
+const app = express()
+app.use(express.json({ limit: '32kb' }))
+app.use((req, res, next) => {
+    const supplied = Buffer.from(req.get('authorization') || '')
+    const expected = Buffer.from(`Bearer ${API_TOKEN}`)
+    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+        return res.status(401).json({ error: 'No autorizado' })
+    }
+    next()
+})
+app.get('/health', (req, res) => res.json({ connected: Boolean(socketActivo) }))
+app.post('/send', async (req, res) => {
+    const text = req.body?.text
+    if (typeof text !== 'string' || !text.trim() || text.length > 4000) return res.status(400).json({ error: 'Texto inválido' })
+    if (!socketActivo) return res.status(503).json({ error: 'WhatsApp desconectado' })
+    try {
+        const sent = await socketActivo.sendMessage(`${NUMERO_PERMITIDO}@s.whatsapp.net`, { text })
+        registrarMensaje(sent?.key?.id)
+        res.json({ ok: true, id: sent?.key?.id })
+    } catch { res.status(502).json({ error: 'No se pudo enviar' }) }
+})
+app.listen(3000, '0.0.0.0', () => console.log('API interna en puerto 3000'))
 
 // ═══════════ VALIDAR USUARIO ═══════════
 
@@ -242,6 +273,7 @@ async function connectToWhatsApp() {
         }
 
         if (connection === 'close') {
+            if (socketActivo === sock) socketActivo = null
 
             const statusCode =
                 lastDisconnect?.error?.output?.statusCode
@@ -274,6 +306,7 @@ async function connectToWhatsApp() {
         }
 
         if (connection === 'open') {
+            socketActivo = sock
 
             if (reconexionPendiente) {
                 clearTimeout(reconexionPendiente)
@@ -284,8 +317,8 @@ async function connectToWhatsApp() {
             console.log('✅ Bot conectado a WhatsApp')
             console.log('✅ Botonera interactiva habilitada')
             console.log('🔒 Modo privado activado')
-            console.log('📱 Número:', NUMERO_PERMITIDO)
-            console.log('🔑 LID:', LID_PERMITIDO)
+            
+            
             console.log('🚫 Grupos bloqueados')
             console.log('🚫 Otros usuarios bloqueados')
             console.log('🟢 Esperando comandos...')
@@ -394,6 +427,26 @@ async function connectToWhatsApp() {
 
                     // ═══════════ ESTADO DEL BOT ═══════════
 
+                    case '!n8n':
+                    case 'n8n': {
+                        if (!N8N_WEBHOOK_URL || !N8N_TOKEN) {
+                            await sock.sendMessage(jid, { text: 'n8n todavía no está configurado.' })
+                            break
+                        }
+                        try {
+                            const response = await fetch(N8N_WEBHOOK_URL, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${N8N_TOKEN}` },
+                                body: JSON.stringify({ command: 'ping' }),
+                                signal: AbortSignal.timeout(15000)
+                            })
+                            if (!response.ok) throw new Error('Webhook no disponible')
+                            await sock.sendMessage(jid, { text: '✅ n8n respondió correctamente.' })
+                        } catch {
+                            await sock.sendMessage(jid, { text: '❌ No se pudo conectar con n8n.' })
+                        }
+                        break
+                    }
                     case '!estado':
                     case 'estado':
 
