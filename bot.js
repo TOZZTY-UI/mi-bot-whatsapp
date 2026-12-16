@@ -85,6 +85,67 @@ function usuarioAutorizado(message) {
     )
 }
 
+
+// ═══════════ PARSEAR EVENTO ═══════════
+
+function parseEventRequest(text) {
+    const pattern = /^Hola, quiero consultar por un evento\.\s*\r?\nTu nombre:[ \t]*([^\r\n]+)\r?\nTu número de teléfono:[ \t]*([^\r\n]+)\r?\nTipo de evento:[ \t]*([^\r\n]+)\r?\nDescribe tu evento:[ \t]*([\s\S]+)$/i;
+
+    const match = text.trim().match(pattern);
+
+    if (!match) return null;
+
+    return {
+        command: 'evento',
+        nombre: match[1].trim(),
+        numero: match[2].trim(),
+        tipo_evento: match[3].trim(),
+        descripcion: match[4].trim()
+    };
+}
+
+async function enviarSolicitudEvento(evento) {
+    if (!N8N_WEBHOOK_URL || !N8N_TOKEN) {
+        throw new Error('n8n no está configurado')
+    }
+
+    const webhook = new URL(N8N_WEBHOOK_URL)
+    if (!['http:', 'https:'].includes(webhook.protocol)) {
+        throw new Error('URL del webhook inválida')
+    }
+
+    const response = await fetch(webhook, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${N8N_TOKEN}`
+        },
+        body: JSON.stringify(evento),
+        signal: AbortSignal.timeout(15000)
+    })
+
+    if (!response.ok) {
+        throw new Error(`n8n rechazó la solicitud (HTTP ${response.status})`)
+    }
+}
+
+function obtenerTexto(message) {
+    let contenido = message.message
+    while (
+        contenido?.viewOnceMessage?.message ||
+        contenido?.viewOnceMessageV2?.message ||
+        contenido?.viewOnceMessageV2Extension?.message ||
+        contenido?.ephemeralMessage?.message
+    ) {
+        contenido = contenido.viewOnceMessage?.message ||
+            contenido.viewOnceMessageV2?.message ||
+            contenido.viewOnceMessageV2Extension?.message ||
+            contenido.ephemeralMessage?.message
+    }
+    return contenido?.conversation || contenido?.extendedTextMessage?.text || null
+}
+
+
 // ═══════════ MENÚ INTERACTIVO ═══════════
 
 async function enviarMenu(sock, jid) {
@@ -113,22 +174,22 @@ async function enviarMenu(sock, jid) {
                             {
                                 name: 'quick_reply',
                                 buttonParamsJson: JSON.stringify({
-                                    display_text: '🕒 Consultar hora',
-                                    id: 'hora'
+                                    display_text: '📅 Consultar disponibilidad',
+                                    id: 'evento_disponibilidad'
                                 })
                             },
                             {
                                 name: 'quick_reply',
                                 buttonParamsJson: JSON.stringify({
-                                    display_text: '👋 Saludar',
-                                    id: 'saludo'
+                                    display_text: '💰 Solicitar cotización',
+                                    id: 'evento_cotizacion'
                                 })
                             },
                             {
                                 name: 'quick_reply',
                                 buttonParamsJson: JSON.stringify({
-                                    display_text: '📋 Mostrar menú',
-                                    id: 'menu'
+                                    display_text: '👤 Hablar con un ejecutivo',
+                                    id: 'evento_ejecutivo'
                                 })
                             }
                         ]
@@ -192,6 +253,20 @@ function registrarMensaje(id) {
 
 // ═══════════ LEER MENSAJES Y BOTONES ═══════════
 
+function getButtonId(message) {
+    const paramsJson = message?.message?.interactiveResponseMessage
+        ?.nativeFlowResponseMessage?.paramsJson
+
+    if (typeof paramsJson !== 'string') return null
+
+    try {
+        const params = JSON.parse(paramsJson)
+        return typeof params?.id === 'string' ? params.id : null
+    } catch {
+        return null
+    }
+}
+
 function obtenerComando(message) {
 
     let contenido = message.message
@@ -219,25 +294,7 @@ function obtenerComando(message) {
         contenido?.listResponseMessage?.singleSelectReply
             ?.selectedRowId
 
-    const respuesta =
-        contenido?.interactiveResponseMessage
-            ?.nativeFlowResponseMessage?.paramsJson
-
-    if (respuesta) {
-        try {
-
-            const params = JSON.parse(respuesta)
-
-            texto = params.id || texto
-
-        } catch (error) {
-
-            console.error(
-                'Error al leer botón:',
-                error.message
-            )
-        }
-    }
+    texto = getButtonId(message) ?? texto
 
     return typeof texto === 'string'
         ? texto.trim().toLowerCase()
@@ -361,6 +418,39 @@ async function connectToWhatsApp() {
             if (Date.now() - timestamp > 60_000) continue
 
             // Obtener texto o botón
+            const textoOriginal = obtenerTexto(message)
+            const solicitudEvento = typeof textoOriginal === 'string'
+                ? parseEventRequest(textoOriginal)
+                : null
+            const candidatoEvento = typeof textoOriginal === 'string' &&
+                /^Hola, quiero consultar por un evento\./i.test(textoOriginal.trim())
+
+            if (candidatoEvento) {
+                if (!solicitudEvento ||
+                    solicitudEvento.nombre.length > 120 ||
+                    solicitudEvento.tipo_evento.length > 120 ||
+                    solicitudEvento.descripcion.length > 3000 ||
+                    !/^[+()\d\s.-]{7,25}$/.test(solicitudEvento.numero)) {
+                    await sock.sendMessage(jid, {
+                        text: '⚠️ La solicitud de evento está incompleta o contiene datos inválidos. Revisa nombre, teléfono, tipo y descripción.'
+                    })
+                    continue
+                }
+
+                try {
+                    await enviarSolicitudEvento(solicitudEvento)
+                    await sock.sendMessage(jid, {
+                        text: '✅ Recibimos tu solicitud de evento. Nos pondremos en contacto contigo.'
+                    })
+                } catch (error) {
+                    console.error('❌ Error al enviar evento a n8n:', error.message)
+                    await sock.sendMessage(jid, {
+                        text: '❌ No pudimos registrar tu solicitud ahora. Inténtalo más tarde.'
+                    })
+                }
+                continue
+            }
+
             const texto = obtenerComando(message)
 
             if (!texto) continue
